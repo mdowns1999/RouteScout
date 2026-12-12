@@ -58,7 +58,7 @@ export const INTEREST_TYPE_MAP: Record<string, string[]> = {
   museums_history:    ["museum", "historical_landmark"],
   historic_landmarks: ["historical_landmark"],
   art_galleries:      ["art_gallery"],
-  adventure_sports:   ["sports_complex", "climbing_gym", "ski_resort"],
+  adventure_sports:   ["sports_complex", "adventure_sports_center", "ski_resort"],
   theme_parks:        ["amusement_park", "tourist_attraction"],
   local_shops:        ["shopping_mall", "store", "market"],
   hidden_gems:        ["observation_deck", "botanical_garden", "wildlife_park", "visitor_center"],

@@ -26,7 +26,7 @@ interface ApiPlace {
   nationalPhoneNumber?: string
   editorialSummary?: { text: string }
   googleMapsUri?: string
-  priceLevel?: number
+  priceLevel?: string // e.g. "PRICE_LEVEL_MODERATE"
 }
 
 // --- Module-level caches (survive re-renders and step navigation; reset on page refresh) ---
@@ -51,14 +51,12 @@ function placesCacheKey(
   midpoint: LatLng,
   types: string[],
   radiusMeters: number,
-  priceLevels: string[],
   rankPreference: string
 ): string {
   return [
     `${midpoint.lat.toFixed(4)},${midpoint.lng.toFixed(4)}`,
     [...types].sort().join(","),
     Math.round(radiusMeters),
-    priceLevels.join(","),
     rankPreference,
   ].join("|")
 }
@@ -96,12 +94,22 @@ function sampleMidpoints(path: LatLng[], intervalMiles: number, maxPoints: numbe
   return points
 }
 
-function getBudgetPriceLevels(budget: string): string[] {
+// Places API (New) returns price as an enum string; Place.priceLevel uses 0 = unknown/free, 1–4
+const PRICE_LEVEL_NUMBERS: Record<string, number> = {
+  PRICE_LEVEL_INEXPENSIVE: 1,
+  PRICE_LEVEL_MODERATE: 2,
+  PRICE_LEVEL_EXPENSIVE: 3,
+  PRICE_LEVEL_VERY_EXPENSIVE: 4,
+}
+
+// Highest price level allowed for a budget; 0 = no filter.
+// Filtered client-side because searchNearby rejects the `priceLevels` request field.
+function getBudgetMaxPriceLevel(budget: string): number {
   switch (budget) {
-    case "0-50":    return ["PRICE_LEVEL_FREE", "PRICE_LEVEL_INEXPENSIVE"]
-    case "50-100":  return ["PRICE_LEVEL_FREE", "PRICE_LEVEL_INEXPENSIVE", "PRICE_LEVEL_MODERATE"]
-    case "100-200": return ["PRICE_LEVEL_FREE", "PRICE_LEVEL_INEXPENSIVE", "PRICE_LEVEL_MODERATE", "PRICE_LEVEL_EXPENSIVE"]
-    default:        return [] // "200+" — no filter, show all
+    case "0-50":    return 1
+    case "50-100":  return 2
+    case "100-200": return 3
+    default:        return 0 // "200+" — no filter, show all
   }
 }
 
@@ -110,13 +118,12 @@ async function fetchPlacesAtPoint(
   types: string[],
   apiKey: string,
   radiusMeters: number,
-  priceLevels: string[],
   rankPreference: string
 ): Promise<ApiPlace[]> {
-  const key = placesCacheKey(midpoint, types, radiusMeters, priceLevels, rankPreference)
+  const key = placesCacheKey(midpoint, types, radiusMeters, rankPreference)
   if (placesCache.has(key)) return placesCache.get(key)!
 
-  const body: Record<string, unknown> = {
+  const body = {
     locationRestriction: {
       circle: {
         center: { latitude: midpoint.lat, longitude: midpoint.lng },
@@ -126,9 +133,6 @@ async function fetchPlacesAtPoint(
     includedTypes: types,
     maxResultCount: 20,
     rankPreference,
-  }
-  if (priceLevels.length > 0) {
-    body.priceLevels = priceLevels
   }
   const res = await fetch("https://places.googleapis.com/v1/places:searchNearby", {
     method: "POST",
@@ -142,7 +146,11 @@ async function fetchPlacesAtPoint(
     },
     body: JSON.stringify(body),
   })
-  if (!res.ok) return []
+  if (!res.ok) {
+    const err = await res.json().catch(() => null) as { error?: { message?: string } } | null
+    console.warn(`Places searchNearby failed (${res.status}) for [${types.join(", ")}]: ${err?.error?.message ?? "unknown error"}`)
+    return []
+  }
   const data = await res.json() as { places?: ApiPlace[] }
   const places = data.places ?? []
   placesCache.set(key, places)
@@ -169,7 +177,7 @@ function toPlace(raw: ApiPlace, startLatLng: LatLng, apiKey: string): Place {
     phone: raw.nationalPhoneNumber ?? null,
     description: raw.editorialSummary?.text ?? null,
     mapsUrl: raw.googleMapsUri ?? null,
-    priceLevel: raw.priceLevel ?? 0,
+    priceLevel: PRICE_LEVEL_NUMBERS[raw.priceLevel ?? ""] ?? 0,
   }
 }
 
@@ -270,7 +278,7 @@ export default function RoutePolyline({ startLatLng, endLatLng, waypoints, fetch
 
       const searchRadiusMiles = parseFloat(state.searchRadius ?? "25")
       const radiusMeters = searchRadiusMiles * 1609.34
-      const priceLevels = getBudgetPriceLevels(state.budget)
+      const maxPriceLevel = getBudgetMaxPriceLevel(state.budget)
       const rankPreference = state.rankPreference ?? "POPULARITY"
 
       // Sample evenly along the full route. Interval = 2× search radius ensures circles
@@ -288,14 +296,18 @@ export default function RoutePolyline({ startLatLng, endLatLng, waypoints, fetch
       const allRaw = await Promise.all(
         state.selectedInterests.flatMap((catId) => {
           const types = INTEREST_TYPE_MAP[catId] ?? []
-          return midpoints.map((mp) => fetchPlacesAtPoint(mp, types, apiKey, radiusMeters, priceLevels, rankPreference))
+          return midpoints.map((mp) => fetchPlacesAtPoint(mp, types, apiKey, radiusMeters, rankPreference))
         })
       )
       if (cancelled) return
 
+      // Places with no listed price (parks, trails, etc.) are kept regardless of budget
       const seen = new Map<string, Place>()
       for (const raw of allRaw.flat()) {
-        if (!seen.has(raw.id)) seen.set(raw.id, toPlace(raw, startLatLng, apiKey))
+        if (seen.has(raw.id)) continue
+        const place = toPlace(raw, startLatLng, apiKey)
+        if (maxPriceLevel > 0 && place.priceLevel > maxPriceLevel) continue
+        seen.set(raw.id, place)
       }
       const places = [...seen.values()].sort((a, b) => b.rating - a.rating)
       dispatch({ type: "SET_AVAILABLE_STOPS", payload: places })
